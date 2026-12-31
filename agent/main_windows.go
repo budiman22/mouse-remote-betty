@@ -1,6 +1,6 @@
 //go:build windows
 
-// Mouse Remote Betty v4.7 — agen mouse/keyboard/screenshot lewat Tailscale.
+// Mouse Remote Betty v4.8 — agen mouse/keyboard/screenshot lewat Tailscale.
 // Satu file .exe, tanpa instalasi. Protokol HTTP port 8765 dengan token
 // unik per komputer; sejak v4.5 token hanya lewat header
 // Authorization: Bearer (tidak lagi ?token= di URL), ada rate limit
@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,7 +34,7 @@ const port = 8765
 
 // Versi yang ditampilkan ke pemilik (judul jendela, status, tray, /ping)
 // supaya jelas terlihat bila .exe sudah diperbarui.
-const appVersion = "4.7"
+const appVersion = "4.8"
 const appTitle = "Mouse Remote Betty v" + appVersion
 
 var (
@@ -42,15 +43,21 @@ var (
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	advapi32 = syscall.NewLazyDLL("advapi32.dll")
 
-	procSetCursorPos          = user32.NewProc("SetCursorPos")
-	procGetCursorPos          = user32.NewProc("GetCursorPos")
-	procMouseEvent            = user32.NewProc("mouse_event")
-	procSendInput             = user32.NewProc("SendInput")
-	procGetSystemMetrics      = user32.NewProc("GetSystemMetrics")
-	procGetDC                 = user32.NewProc("GetDC")
-	procReleaseDC             = user32.NewProc("ReleaseDC")
-	procEnumWindows           = user32.NewProc("EnumWindows")
-	procGetWindowTextW        = user32.NewProc("GetWindowTextW")
+	procSetCursorPos     = user32.NewProc("SetCursorPos")
+	procGetCursorPos     = user32.NewProc("GetCursorPos")
+	procMouseEvent       = user32.NewProc("mouse_event")
+	procSendInput        = user32.NewProc("SendInput")
+	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
+	procGetDC            = user32.NewProc("GetDC")
+	procReleaseDC        = user32.NewProc("ReleaseDC")
+	procEnumWindows      = user32.NewProc("EnumWindows")
+	// InternalGetWindowText membaca teks jendela TANPA mengirim
+	// WM_GETTEXT ke utas pemiliknya. GetWindowTextW mengirim pesan
+	// sinkron: satu aplikasi yang macet (atau jendela agen sendiri
+	// saat utas UI sibuk) cukup untuk menggantung /windows dan
+	// instansi kedua (cacat uji v4.7 2026-12-31).
+	procInternalGetWindowText = user32.NewProc("InternalGetWindowText")
+	procShowWindowAsync       = user32.NewProc("ShowWindowAsync")
 	procIsWindowVisible       = user32.NewProc("IsWindowVisible")
 	procGetWindowThreadProcID = user32.NewProc("GetWindowThreadProcessId")
 	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
@@ -63,15 +70,18 @@ var (
 	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
 	procPostQuitMessage       = user32.NewProc("PostQuitMessage")
 	procSetWindowTextW        = user32.NewProc("SetWindowTextW")
-	procSendMessageW          = user32.NewProc("SendMessageW")
-	procMessageBoxW           = user32.NewProc("MessageBoxW")
-	procLoadCursorW           = user32.NewProc("LoadCursorW")
-	procSetTimer              = user32.NewProc("SetTimer")
-	procOpenClipboard         = user32.NewProc("OpenClipboard")
-	procEmptyClipboard        = user32.NewProc("EmptyClipboard")
-	procSetClipboardData      = user32.NewProc("SetClipboardData")
-	procCloseClipboard        = user32.NewProc("CloseClipboard")
-	procSetProcessDPIAware    = user32.NewProc("SetProcessDPIAware")
+	// SendMessageW hanya dipakai ke kontrol milik utas UI sendiri
+	// (WM_SETFONT, BM_GETCHECK, BM_SETCHECK) dari utas UI — tidak
+	// pernah dari handler HTTP, jadi tidak bisa deadlock lintas utas.
+	procSendMessageW       = user32.NewProc("SendMessageW")
+	procMessageBoxW        = user32.NewProc("MessageBoxW")
+	procLoadCursorW        = user32.NewProc("LoadCursorW")
+	procSetTimer           = user32.NewProc("SetTimer")
+	procOpenClipboard      = user32.NewProc("OpenClipboard")
+	procEmptyClipboard     = user32.NewProc("EmptyClipboard")
+	procSetClipboardData   = user32.NewProc("SetClipboardData")
+	procCloseClipboard     = user32.NewProc("CloseClipboard")
+	procSetProcessDPIAware = user32.NewProc("SetProcessDPIAware")
 
 	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
 	procCreateCompatibleBitmap = gdi32.NewProc("CreateCompatibleBitmap")
@@ -496,7 +506,7 @@ var enumCallback = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
 		return 1
 	}
 	buf := make([]uint16, 512)
-	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	n, _, _ := procInternalGetWindowText.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 	if n == 0 {
 		return 1
 	}
@@ -594,7 +604,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			asal = "baru"
 		}
 		tray := "tidak"
-		if trayAdded {
+		if trayIsAdded() {
 			tray = "ada"
 		}
 		jendela := "sembunyi"
@@ -724,7 +734,10 @@ func handler(w http.ResponseWriter, r *http.Request) {
 					// supaya terangkat ke depan walau sembunyi di tray.
 					requestShowMainWindow()
 				} else {
-					procShowWindow.Call(wi.Hwnd, 9) // SW_RESTORE
+					// ShowWindowAsync: ShowWindow biasa mengirim pesan
+					// sinkron ke utas jendela tujuan; jendela yang
+					// macet akan menggantung handler HTTP ini.
+					procShowWindowAsync.Call(wi.Hwnd, 9) // SW_RESTORE
 					procSetForegroundWindow.Call(wi.Hwnd)
 				}
 				writeText(w, "OK focus "+wi.Title)
@@ -869,7 +882,7 @@ func autostartValueExists() bool {
 
 // ---- clipboard ----
 func copyToClipboard(text string) {
-	if r, _, _ := procOpenClipboard.Call(0); r == 0 {
+	if r, _, _ := procOpenClipboard.Call(hwndMain); r == 0 {
 		return
 	}
 	defer procCloseClipboard.Call()
@@ -956,6 +969,26 @@ func messageBox(text, title string, flags uint32) uintptr {
 	return r
 }
 
+// Hasil pembuatan shortcut dari goroutine COM, diambil utas jendela
+// saat pesan wmShortcutDone tiba.
+var (
+	shortcutResultMu  sync.Mutex
+	shortcutResultLnk string
+	shortcutResultErr error
+)
+
+func storeShortcutResult(lnk string, err error) {
+	shortcutResultMu.Lock()
+	shortcutResultLnk, shortcutResultErr = lnk, err
+	shortcutResultMu.Unlock()
+}
+
+func takeShortcutResult() (string, error) {
+	shortcutResultMu.Lock()
+	defer shortcutResultMu.Unlock()
+	return shortcutResultLnk, shortcutResultErr
+}
+
 var windowProc = syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	if message == wmTrayCallback {
 		handleTrayEvent(lParam)
@@ -969,8 +1002,39 @@ var windowProc = syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, 
 		return 0
 	}
 	if wmTaskbarCreated != 0 && message == wmTaskbarCreated {
-		trayAdded = false // Explorer restart, ikon lama hilang
-		addTrayIcon()
+		// Explorer restart, ikon lama hilang. Pendaftaran ulang
+		// dikerjakan goroutine tray, bukan utas jendela ini.
+		requestTraySync()
+		return 0
+	}
+	if message == wmTrayFailed {
+		// Ikon tray gagal didaftarkan berulang kali (dilaporkan
+		// goroutine tray). Bila jendela sembunyi, tampilkan +
+		// sebabnya sekali, jangan diam.
+		if !trayErrorShown && !mainWindowVisible() {
+			trayErrorShown = true
+			showMainWindow()
+			messageBox("Ikon tray gagal didaftarkan berulang kali ("+trayLastError()+"). "+
+				"Jendela ditampilkan supaya agen tetap bisa dibuka dan dihentikan.",
+				appTitle, 0x30) // MB_ICONWARNING
+		}
+		return 0
+	}
+	if message == wmShortcutDone {
+		lnk, err := takeShortcutResult()
+		switch {
+		case err != nil && lnk == "":
+			messageBox("Shortcut gagal dibuat: "+err.Error(), appTitle, 0x10) // MB_ICONERROR
+		case err != nil:
+			messageBox("Shortcut sudah dibuat di Desktop:\r\n"+lnk+
+				"\r\n\r\nTapi shortcut versi lama gagal dihapus: "+err.Error(), appTitle, 0x30)
+		default:
+			messageBox("Shortcut sudah dibuat di Desktop:\r\n"+lnk, appTitle, 0x40)
+		}
+		return 0
+	}
+	if message == wmStopNow {
+		procDestroyWindow.Call(hwndMain)
 		return 0
 	}
 	switch message {
@@ -983,28 +1047,14 @@ var windowProc = syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, 
 		// (stopAgent). Jalan kembali bila ikon tray belum ada:
 		// ikon dicoba lagi tiap detik (WM_TIMER), dan membuka .exe
 		// lagi menampilkan jendela salinan yang sembunyi ini.
-		if !trayAdded {
-			addTrayIcon()
-		}
 		hideToTray()
 		return 0
 	case 0x0113: // WM_TIMER (tiap detik)
-		trayTickCount++
-		if !trayAdded {
-			addTrayIcon() // coba lagi sampai Explorer menerima ikonnya
-		} else if trayTickCount%5 == 0 {
-			verifyTrayIcon() // ikon bisa hilang diam-diam (Explorer restart)
-		}
-		if !trayAdded && trayFailStreak >= 10 && !trayErrorShown &&
-			!mainWindowVisible() {
-			// Ikon tidak kunjung diterima dan jendela sembunyi:
-			// tampilkan jendela + sebabnya, jangan diam.
-			trayErrorShown = true
-			showMainWindow()
-			messageBox("Ikon tray gagal didaftarkan berulang kali ("+trayLastErr+"). "+
-				"Jendela ditampilkan supaya agen tetap bisa dibuka dan dihentikan.",
-				appTitle, 0x30) // MB_ICONWARNING
-		}
+		// HANYA menyegarkan label. Pemeriksaan/pendaftaran ikon tray
+		// TIDAK di sini: Shell_NotifyIcon adalah IPC sinkron ke
+		// Explorer, dan menjalankannya di utas jendela membuat
+		// jendela "Not responding" begitu Explorer sibuk/macet
+		// (cacat v4.7). Itu tugas goroutine tray (trayWorker).
 		refreshLabels()
 		return 0
 	case 0x0111: // WM_COMMAND
@@ -1029,11 +1079,14 @@ var windowProc = syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, 
 				}
 			}
 		case idShortcut:
-			if lnk, err := createDesktopShortcut(); err != nil {
-				messageBox("Shortcut gagal dibuat: "+err.Error(), appTitle, 0x10) // MB_ICONERROR
-			} else {
-				messageBox("Shortcut sudah dibuat di Desktop:\r\n"+lnk, appTitle, 0x40)
-			}
+			// COM IShellLink di goroutine sendiri supaya utas
+			// jendela tidak pernah menunggu shell; hasil kembali
+			// lewat pesan wmShortcutDone.
+			go func() {
+				lnk, err := createDesktopShortcut()
+				storeShortcutResult(lnk, err)
+				procPostMessageW.Call(hwndMain, wmShortcutDone, 0, 0)
+			}()
 		case idStop:
 			// MB_YESNO | MB_ICONWARNING, IDYES = 6. Berhenti sungguhan,
 			// sama seperti menu tray Hentikan (stopAgent).
@@ -1054,7 +1107,7 @@ var windowProc = syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, 
 		}
 		return 0
 	case 0x0002: // WM_DESTROY
-		removeTrayIcon()
+		requestTrayDelete() // goroutine tray yang mencabut ikonnya
 		procPostQuitMessage.Call(0)
 		return 0
 	}
@@ -1063,6 +1116,10 @@ var windowProc = syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, 
 })
 
 func main() {
+	// Jendela dan message loop harus tetap di satu utas OS yang
+	// sama; tanpa ini goroutine utama bisa berpindah utas di antara
+	// panggilan Win32 dan pesan jendela jadi tidak konsisten.
+	runtime.LockOSThread()
 	if unsafe.Sizeof(input{}) != 40 {
 		panic("ukuran struct INPUT salah")
 	}
@@ -1097,11 +1154,11 @@ func main() {
 			uintptr(unsafe.Pointer(utf16Ptr("MouseRemoteBettyWindow"))), 0)
 		if existing != 0 {
 			buf := make([]uint16, 256)
-			procGetWindowTextW.Call(existing,
+			procInternalGetWindowText.Call(existing,
 				uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 			oldTitle := syscall.UTF16ToString(buf)
-			procShowWindow.Call(existing, swShow)
-			procShowWindow.Call(existing, swRestore)
+			procShowWindowAsync.Call(existing, swShow)
+			procShowWindowAsync.Call(existing, swRestore)
 			procSetForegroundWindow.Call(existing)
 			if oldTitle != "" && oldTitle != appTitle {
 				messageBox("Yang masih jalan adalah versi lama: "+oldTitle+".\r\n\r\n"+
@@ -1203,7 +1260,9 @@ func main() {
 		uintptr(unsafe.Pointer(utf16Ptr("TaskbarCreated")))); r != 0 {
 		wmTaskbarCreated = uint32(r)
 	}
-	addTrayIcon()
+	// Ikon tray diurus goroutine khusus sejak awal; utas jendela
+	// tidak pernah memanggil Shell_NotifyIcon langsung.
+	startTrayWorker()
 	refreshLabels()
 	if !background && serverErr != "" {
 		messageBox("Agen belum jalan:\r\n\r\n"+serverErr, appTitle, 0x30)

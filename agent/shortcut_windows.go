@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -169,7 +170,40 @@ func createDesktopShortcut() (string, error) {
 	if err := hresultErr("IPersistFile.Save", hr); err != nil {
 		return "", err
 	}
+	// Satu shortcut saja: hapus shortcut versi lama
+	// ("Mouse Remote Betty v*.lnk" selain yang baru dibuat ini),
+	// supaya Desktop tidak menumpuk tiap versi. Kegagalan menghapus
+	// dilaporkan bersama jalur shortcut yang sudah jadi, bukan
+	// menyembunyikan keberhasilannya.
+	if err := removeOldShortcuts(desktop, filepath.Base(lnkPath)); err != nil {
+		return lnkPath, err
+	}
 	return lnkPath, nil
+}
+
+// removeOldShortcuts menghapus shortcut Mouse Remote versi lama di
+// folder Desktop, menyisakan keepName.
+func removeOldShortcuts(desktop, keepName string) error {
+	entries, err := os.ReadDir(desktop)
+	if err != nil {
+		return fmt.Errorf("membaca folder Desktop: %w", err)
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	var failed []string
+	for _, name := range oldShortcutNames(names, keepName) {
+		if err := os.Remove(filepath.Join(desktop, name)); err != nil {
+			failed = append(failed, name)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("shortcut lama tidak terhapus: %s", strings.Join(failed, ", "))
+	}
+	return nil
 }
 
 // ensureDesktopShortcutFirstRun: pada jalan pertama versi ini, buat
@@ -182,7 +216,7 @@ func ensureDesktopShortcutFirstRun() {
 	if _, err := os.Stat(marker); err == nil {
 		return
 	}
-	if _, err := createDesktopShortcut(); err != nil {
+	if lnk, err := createDesktopShortcut(); err != nil && lnk == "" {
 		return // coba lagi jalan berikutnya; tombol manual tetap ada
 	}
 	_ = os.MkdirAll(filepath.Dir(tokenPath), 0o700)

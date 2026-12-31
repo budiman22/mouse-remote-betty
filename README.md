@@ -1,26 +1,28 @@
-# Mouse Remote Betty v4.7 (.exe)
+# Mouse Remote Betty v4.8 (.exe)
 
 Agen kecil untuk Windows: Betty bisa menggerakkan mouse, mengetik, dan
 melihat layar PC lewat Tailscale, sementara pemilik PC bekerja dengan
-tangannya sendiri. Satu berkas `MouseRemoteBetty-v4.7.exe`, tidak perlu
+tangannya sendiri. Satu berkas `MouseRemoteBetty-v4.8.exe`, tidak perlu
 instalasi, tidak ada jendela hitam.
 
 ## Cara pakai
 
 1. Pastikan Tailscale di PC Windows menyala dan sudah login.
 2. **Tutup Mouse Remote versi lama (v3) dulu** — portnya sama (8765),
-   dua-duanya tidak bisa jalan bersamaan. Jendela v4.7 akan memberi tahu
+   dua-duanya tidak bisa jalan bersamaan. Jendela v4.8 akan memberi tahu
    kalau port masih dipakai; tutup v3 lalu klik **Coba Lagi**.
-3. Klik dua kali `MouseRemoteBetty-v4.7.exe`. Jendela menampilkan status
+3. Klik dua kali `MouseRemoteBetty-v4.8.exe`. Jendela menampilkan status
    (jalan/belum), alamat `http://100.x.x.x:8765/`, dan aktivitas terakhir.
 4. **Jalan sendiri saat Windows login menyala secara bawaan** sejak
    pertama kali dijalankan (seperti Tailscale): sesudah PC mati lalu
    dinyalakan dan login, agen langsung jalan diam-diam di tray.
    Hilangkan centang **Jalan sendiri saat Windows login** untuk
    mencopotnya; pilihan itu diingat dan tidak ditimpa lagi.
-5. **Shortcut Desktop** `Mouse Remote Betty v4.7` dibuat otomatis pada
-   jalan pertama versi ini. Tombol **Buat Shortcut di Desktop** di
-   jendela utama membuatnya lagi / memperbaruinya bila .exe dipindah.
+5. **Shortcut Desktop** `Mouse Remote Betty v4.8` dibuat otomatis pada
+   jalan pertama versi ini; shortcut versi lama di Desktop dihapus
+   otomatis, jadi selalu tinggal satu. Tombol **Buat Shortcut di
+   Desktop** di jendela utama membuatnya lagi / memperbaruinya bila
+   .exe dipindah.
    Menghapus shortcut tidak membuatnya muncul lagi sendiri.
 6. **Menutup jendela tidak menghentikan agen** — jendela hanya
    menyembunyi ke ikon tray di pojok kanan bawah, dekat jam.
@@ -69,6 +71,9 @@ instalasi, tidak ada jendela hitam.
   daftar jendela, fokus jendela. **Tidak ada kemampuan menghapus berkas**,
   menjalankan program, atau membaca isi disk.
 - Satu salinan saja yang boleh jalan; membuka .exe kedua menampilkan jendela salinan yang sudah jalan (termasuk yang sembunyi di tray).
+- Ikon tray diurus goroutine khusus, bukan utas jendela: Explorer
+  yang sibuk/macet tidak bisa membuat jendela "Not responding"
+  (cacat v4.7, diperbaiki v4.8).
 
 ## Protokol (sama dengan v3)
 
@@ -76,7 +81,7 @@ Semua permintaan `GET` dengan header `Authorization: Bearer <token>` (token di U
 
 | Endpoint | Parameter | Balasan |
 |---|---|---|
-| `/ping` | — | `OK screen=1920x1080 token=lama tray=ada window=tampil version=4.7` |
+| `/ping` | — | `OK screen=1920x1080 token=lama tray=ada window=tampil version=4.8` |
 | `/shot` | — | PNG layar utama |
 | `/move` `/click` `/rclick` `/dclick` | `x`, `y` | `OK x=.. y=..` |
 | `/drag` | `x1 y1 x2 y2` | `OK drag` |
@@ -84,7 +89,7 @@ Semua permintaan `GET` dengan header `Authorization: Bearer <token>` (token di U
 | `/type` | `text` | `OK` (sintaks SendKeys) |
 | `/key` | `keys` | `OK` (mis. `{ENTER}`, `%{TAB}`, `^{s}`) |
 | `/pos` | — | `OK x=.. y=..` |
-| `/show` | — | `OK show Mouse Remote Betty v4.7` — paksa jendela agen tampil (pemulihan bila ikon tray hilang) |
+| `/show` | — | `OK show Mouse Remote Betty v4.8` — paksa jendela agen tampil (pemulihan bila ikon tray hilang) |
 | `/windows` | — | baris `pid<TAB>proses<TAB>judul` (jendela agen sendiri ikut, ditandai `[sembunyi di tray]` bila sembunyi) |
 | `/focus` | `title` (potongan judul) | `OK focus <judul>` / `NOTFOUND` |
 
@@ -101,7 +106,7 @@ shortcut Desktop. Membuat ulang .syso bila ikon berubah:
 
 ```
 cd v4
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o MouseRemoteBetty-v4.7.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o MouseRemoteBetty-v4.8.exe .
 go test ./...   # uji SendKeys, screenshot, auth header, rate limit, validasi
 ```
 

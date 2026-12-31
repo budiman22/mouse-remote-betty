@@ -1,9 +1,9 @@
 ---
 name: mouse-remote-windows
-description: Control a Windows PC's mouse and keyboard and read its screen through Mouse Remote Betty v4.7, a single .exe agent over Tailscale with a unique per-computer token the owner gives their AI agent. Use to open and operate desktop apps (schematic tools, programmers, bench software) while the owner does the hands-on work.
+description: Control a Windows PC's mouse and keyboard and read its screen through Mouse Remote Betty v4.8, a single .exe agent over Tailscale with a unique per-computer token the owner gives their AI agent. Use to open and operate desktop apps (schematic tools, programmers, bench software) while the owner does the hands-on work.
 ---
 
-# Mouse Remote Betty v4.7
+# Mouse Remote Betty v4.8
 
 ## What it is
 A single Windows `.exe` (Go, no dependencies, no black console window) that
@@ -26,11 +26,11 @@ Behaviour is Tailscale-like: install once and it keeps itself ready.
 - **Stopping is explicit**: the **Hentikan** button in the main window
   (with confirmation) or right-click tray icon → **Hentikan**. Only then
   does the agent exit.
-- **Desktop shortcut**: `Mouse Remote Betty v4.7` is created automatically
+- **Desktop shortcut**: `Mouse Remote Betty v4.8` is created automatically (older version shortcuts on the Desktop are removed, only one remains)
   on first run of this version; the window also has a
   "Buat Shortcut di Desktop" button to recreate it if the .exe moves.
 - The window (Indonesian) shows running status, the Tailscale address
-  `http://100.x.x.x:8765/`, last activity, and the visible version (v4.7).
+  `http://100.x.x.x:8765/`, last activity, and the visible version (v4.8).
   Every fix ships with a distinct filename and a visible in-app version.
 - One copy only: opening the .exe again shows the already-running copy's
   window (including one hidden in the tray).
@@ -42,7 +42,7 @@ position worked.
 ## Install (owner, once)
 1. Install Tailscale on the Windows PC and sign in.
 2. Stop any old Mouse Remote version first (same port 8765).
-3. Double-click `MouseRemoteBetty-v4.7.exe`. SmartScreen may warn because
+3. Double-click `MouseRemoteBetty-v4.8.exe`. SmartScreen may warn because
    the .exe is unsigned: **More info → Run anyway** if the file came from a
    trusted source.
 4. Pairing: the token is never shown in the window. Click **Salin Token**
@@ -57,7 +57,7 @@ Set `MOUSE_IP` (the PC's Tailscale IP) and `MOUSE_TOKEN`, then use
 `scripts/mouse.sh`:
 
 - `mouse.sh ping` — reachability, screen size, token origin, tray, version
-  (e.g. `OK screen=1920x1080 token=lama tray=ada window=tampil version=4.7`)
+  (e.g. `OK screen=1920x1080 token=lama tray=ada window=tampil version=4.8`)
 - `mouse.sh shot` — screenshot to /tmp/win-shot.png; read it before clicking
 - `mouse.sh windows` — list open windows (`pid<TAB>process<TAB>title`)
 - `mouse.sh focus "title=Orion"` — bring a window to front by title substring

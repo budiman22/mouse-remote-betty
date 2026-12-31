@@ -7,6 +7,8 @@
 // ikon bawaan Windows supaya aplikasi tetap jalan.
 package main
 
+import "sync"
+
 var (
 	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 	procLoadImageW       = user32.NewProc("LoadImageW")
@@ -19,12 +21,18 @@ const (
 	iconResourceID = 1
 )
 
-var iconCache = map[int32]uintptr{}
+// iconCache diakses utas jendela dan goroutine tray.
+var (
+	iconMu    sync.Mutex
+	iconCache = map[int32]uintptr{}
+)
 
 // appIcon memuat ikon Bengkel C dari resource .exe sendiri pada ukuran
 // yang diminta (Windows memilih entri .ico terdekat). Hasil di-cache
 // supaya tidak membuat HICON baru tiap pemanggilan.
 func appIcon(size int32) uintptr {
+	iconMu.Lock()
+	defer iconMu.Unlock()
 	if icon, ok := iconCache[size]; ok {
 		return icon
 	}

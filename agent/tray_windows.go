@@ -7,7 +7,10 @@
 package main
 
 import (
+	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -35,6 +38,15 @@ const (
 	// (endpoint /show). Jendela hanya boleh disentuh utas pemiliknya,
 	// jadi handler HTTP cukup mem-posting pesan ini.
 	wmShowRequest = 0x8002 // WM_APP + 2
+	// wmTrayFailed: goroutine tray melaporkan ikon gagal
+	// didaftarkan berulang kali; utas jendela yang menampilkan
+	// jendela + kotak pesan.
+	wmTrayFailed = 0x8003 // WM_APP + 3
+	// wmShortcutDone: hasil pembuatan shortcut dari goroutine COM.
+	wmShortcutDone = 0x8004 // WM_APP + 4
+	// wmStopNow: ikon tray sudah dicabut (atau menyerah menunggu),
+	// utas jendela boleh menghancurkan jendela.
+	wmStopNow = 0x8005 // WM_APP + 5
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -83,17 +95,23 @@ type notifyIconData struct {
 	BalloonIcon uintptr
 }
 
+// Keadaan tray. Semua panggilan Shell_NotifyIcon dikerjakan SATU
+// goroutine khusus (trayWorker), tidak pernah utas jendela dan tidak
+// pernah handler HTTP: Shell_NotifyIcon adalah IPC sinkron ke
+// Explorer, jadi Explorer yang sibuk/macet akan menggantung siapa pun
+// yang memanggilnya. Di v4.7 verifikasi NIM_MODIFY tiap 5 detik jalan
+// di utas jendela (WM_TIMER) — jendela jadi "Not responding" padahal
+// server HTTP tetap menjawab ping. Utas lain hanya membaca atomik di
+// bawah ini dan menitip permintaan lewat kanal trayJobs (tidak
+// pernah menunggu).
 var (
-	trayAdded        bool
-	trayBalloonShown bool
-	lastTrayTip      string
-	// trayFailStreak menghitung kegagalan NIM_ADD beruntun; trayLastErr
-	// sebab terakhirnya, ditampilkan ke pemilik bila ikon tidak kunjung
-	// diterima Explorer (tidak boleh gagal diam-diam).
-	trayFailStreak int
+	trayAddedFlag  atomic.Bool
+	trayFailStreak atomic.Int64
+	trayErrMu      sync.Mutex
 	trayLastErr    string
-	trayErrorShown bool
-	trayTickCount  int
+	// Hanya disentuh utas jendela.
+	trayBalloonShown bool
+	trayErrorShown   bool
 	// wmShowRegistered: pesan terdaftar "tampilkan jendelamu" yang
 	// disiarkan instansi kedua (klik shortcut saat agen sembunyi di
 	// tray). ShowWindow dari proses lain sering tidak mengangkat
@@ -104,6 +122,77 @@ var (
 	// ikon tray harus didaftarkan ulang saat itu.
 	wmTaskbarCreated uint32
 )
+
+func trayIsAdded() bool { return trayAddedFlag.Load() }
+
+func trayLastError() string {
+	trayErrMu.Lock()
+	defer trayErrMu.Unlock()
+	return trayLastErr
+}
+
+func setTrayError(s string) {
+	trayErrMu.Lock()
+	trayLastErr = s
+	trayErrMu.Unlock()
+}
+
+// trayJob: permintaan untuk goroutine tray. Semua pengiriman tidak
+// memblokir (kanal berpenyangga, permintaan berlebih dibuang karena
+// pekerjaan berikutnya memeriksa keadaan terbaru juga).
+type trayJob int
+
+const (
+	trayJobSync    trayJob = iota // pastikan ikon terdaftar + tooltip benar
+	trayJobBalloon                // tampilkan balon "masih jalan di sini"
+	trayJobDelete                 // cabut ikon (berhenti)
+)
+
+var trayJobs = make(chan trayJob, 8)
+
+func enqueueTrayJob(j trayJob) {
+	select {
+	case trayJobs <- j:
+	default: // goroutine tray sedang sibuk; permintaan ini terwakili yang lain
+	}
+}
+
+// requestTraySync meminta goroutine tray memastikan ikon terdaftar.
+// Aman dari utas mana pun, tidak pernah menunggu Explorer.
+func requestTraySync() { enqueueTrayJob(trayJobSync) }
+
+func requestTrayDelete() { enqueueTrayJob(trayJobDelete) }
+
+// startTrayWorker menjalankan goroutine tray: mendaftarkan ikon,
+// memverifikasinya tiap 5 detik (NIM_MODIFY; gagal = ikon hilang,
+// daftar ulang), dan mengerjakan permintaan dari utas lain. Inilah
+// satu-satunya tempat Shell_NotifyIcon dipanggil.
+func startTrayWorker() {
+	go func() {
+		addTrayIcon()
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				verifyTrayIcon()
+			case job := <-trayJobs:
+				switch job {
+				case trayJobSync:
+					if trayIsAdded() {
+						verifyTrayIcon()
+					} else {
+						addTrayIcon()
+					}
+				case trayJobBalloon:
+					showTrayBalloon()
+				case trayJobDelete:
+					removeTrayIcon()
+				}
+			}
+		}
+	}()
+}
 
 func copyUTF16(dst []uint16, s string) {
 	u, _ := syscall.UTF16FromString(s)
@@ -142,8 +231,8 @@ func trayData(flags uint32) notifyIconData {
 // tidak diterima Explorer.
 func addTrayIcon() bool {
 	if unsafe.Sizeof(notifyIconData{}) != 976 {
-		trayAdded = false
-		trayLastErr = "ukuran struct NOTIFYICONDATA salah"
+		trayAddedFlag.Store(false)
+		setTrayError("ukuran struct NOTIFYICONDATA salah")
 		return false
 	}
 	d := trayData(nifMessage | nifIcon | nifTip)
@@ -155,18 +244,22 @@ func addTrayIcon() bool {
 		r, _, e = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&d)))
 	}
 	if r == 0 {
-		trayAdded = false
-		trayFailStreak++
-		trayLastErr = e.Error()
+		trayAddedFlag.Store(false)
+		streak := trayFailStreak.Add(1)
+		setTrayError(e.Error())
+		if streak >= 10 {
+			// Beri tahu utas jendela; dia yang memutuskan
+			// menampilkan jendela + sebabnya.
+			procPostMessageW.Call(hwndMain, wmTrayFailed, 0, 0)
+		}
 		return false
 	}
 	// NIM_MODIFY sesudah ADD memastikan ikon, tooltip, dan pesan
 	// callback benar-benar terpasang di shell.
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&d)))
-	trayAdded = true
-	trayFailStreak = 0
-	trayLastErr = ""
-	lastTrayTip = trayTip()
+	trayAddedFlag.Store(true)
+	trayFailStreak.Store(0)
+	setTrayError("")
 	return true
 }
 
@@ -176,38 +269,55 @@ func addTrayIcon() bool {
 // trayAdded bisa tetap true padahal ikonnya sudah tidak ada — persis
 // cacat uji 2026-12-31: /ping bilang tray=ada, ikon tidak kelihatan,
 // jendela tidak bisa dibuka lagi.
+// verifyTrayIcon hanya boleh dipanggil goroutine tray.
 func verifyTrayIcon() {
-	if !trayAdded {
+	if !trayIsAdded() {
 		addTrayIcon()
 		return
 	}
 	d := trayData(nifTip)
 	r, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&d)))
 	if r == 0 {
-		trayAdded = false
+		trayAddedFlag.Store(false)
 		addTrayIcon()
-		return
 	}
-	lastTrayTip = trayTip()
 }
 
-// updateTrayTip memperbarui tooltip hanya bila status berubah.
+var lastTrayTip atomic.Value // string; tooltip terakhir yang diminta
+
+// updateTrayTip dipanggil utas jendela (refreshLabels): hanya
+// menitip permintaan ke goroutine tray bila status berubah, tidak
+// pernah memanggil Shell_NotifyIcon sendiri.
 func updateTrayTip() {
-	if !trayAdded || trayTip() == lastTrayTip {
+	tip := trayTip()
+	if prev, _ := lastTrayTip.Load().(string); prev == tip {
 		return
 	}
-	d := trayData(nifTip)
-	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&d)))
-	lastTrayTip = trayTip()
+	lastTrayTip.Store(tip)
+	requestTraySync()
 }
 
+// removeTrayIcon hanya boleh dipanggil goroutine tray.
 func removeTrayIcon() {
-	if !trayAdded {
+	if !trayIsAdded() {
 		return
 	}
 	d := trayData(0)
 	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&d)))
-	trayAdded = false
+	trayAddedFlag.Store(false)
+}
+
+func showTrayBalloon() {
+	if !trayIsAdded() {
+		if !addTrayIcon() {
+			return
+		}
+	}
+	d := trayData(nifInfo)
+	copyUTF16(d.InfoTitle[:], appTitle)
+	copyUTF16(d.Info[:], "Masih jalan di sini (dekat jam). Klik ikonnya untuk membuka, klik kanan lalu Hentikan untuk berhenti.")
+	d.InfoFlags = niifInfo
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&d)))
 }
 
 // showMainWindow menampilkan jendela dan mengangkatnya ke depan.
@@ -257,32 +367,33 @@ func toggleMainWindow() {
 }
 
 // hideToTray menyembunyikan jendela; agen dan server tetap jalan.
-// Bila ikon tray tidak bisa didaftarkan, jendela TIDAK disembunyikan
-// dan pemilik diberi tahu — menyembunyikan jendela tanpa ikon tray
-// membuat agen tidak bisa dibuka lagi (cacat uji 2026-12-31).
+// Pendaftaran ikon dititipkan ke goroutine tray (utas jendela tidak
+// boleh menunggu Explorer). Bila ikon gagal didaftarkan berulang
+// kali, goroutine tray melapor lewat wmTrayFailed dan jendela
+// ditampilkan lagi + sebabnya — agen tidak pernah terdampar tanpa
+// jalan kembali (selain itu /show dan klik shortcut juga membuka).
 func hideToTray() {
-	if !trayAdded && !addTrayIcon() {
-		showMainWindow()
-		messageBox("Ikon tray gagal didaftarkan ("+trayLastErr+"), jadi jendela tidak disembunyikan supaya agen tetap bisa dibuka. "+
-			"Jalan pemulihan jarak jauh: endpoint /show.",
-			appTitle, 0x30) // MB_ICONWARNING
-		return
-	}
+	requestTraySync()
 	procShowWindow.Call(hwndMain, swHide)
-	if trayAdded && !trayBalloonShown {
+	if !trayBalloonShown {
 		trayBalloonShown = true
-		d := trayData(nifInfo)
-		copyUTF16(d.InfoTitle[:], appTitle)
-		copyUTF16(d.Info[:], "Masih jalan di sini (dekat jam). Klik ikonnya untuk membuka, klik kanan lalu Hentikan untuk berhenti.")
-		d.InfoFlags = niifInfo
-		procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&d)))
+		enqueueTrayJob(trayJobBalloon)
 	}
 }
 
-// stopAgent berhenti sungguhan: cabut ikon tray lalu tutup jendela.
+// stopAgent berhenti sungguhan. Pencabutan ikon dikerjakan
+// goroutine tray; utas jendela tidak menunggunya lebih dari
+// sebentar — bila Explorer macet, jendela tetap ditutup dan
+// Explorer membersihkan ikon sisa sendiri.
 func stopAgent() {
-	removeTrayIcon()
-	procDestroyWindow.Call(hwndMain)
+	go func() {
+		requestTrayDelete()
+		deadline := time.Now().Add(1 * time.Second)
+		for trayIsAdded() && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		procPostMessageW.Call(hwndMain, wmStopNow, 0, 0)
+	}()
 }
 
 func showTrayMenu() {
