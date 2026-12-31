@@ -1,8 +1,11 @@
 //go:build windows
 
-// Mouse Remote Betty v4.4 — agen mouse/keyboard/screenshot lewat Tailscale.
-// Satu file .exe, tanpa instalasi. Protokol HTTP sama persis dengan v3
-// (port 8765, token unik per komputer, endpoint yang sama), bedanya:
+// Mouse Remote Betty v4.5 — agen mouse/keyboard/screenshot lewat Tailscale.
+// Satu file .exe, tanpa instalasi. Protokol HTTP port 8765 dengan token
+// unik per komputer; sejak v4.5 token hanya lewat header
+// Authorization: Bearer (tidak lagi ?token= di URL), ada rate limit
+// per IP, timeout server, dan validasi parameter ketat (400 bila salah).
+// Bedanya dari v3:
 // jendela ramah, token tidak ditampilkan (tombol salin), autostart
 // menyala secara bawaan, dan ikon tray: tutup jendela = sembunyi,
 // berhenti hanya lewat tombol/menu tray "Hentikan" (seperti Tailscale).
@@ -11,14 +14,12 @@ package main
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +33,7 @@ const port = 8765
 
 // Versi yang ditampilkan ke pemilik (judul jendela, status, tray, /ping)
 // supaya jelas terlihat bila .exe sudah diperbarui.
-const appVersion = "4.4"
+const appVersion = "4.5"
 const appTitle = "Mouse Remote Betty v" + appVersion
 
 var (
@@ -168,6 +169,7 @@ var (
 	tokenPath  string
 	listenIP   string
 	serverErr  string
+	tokenErr   string // token gagal disimpan: server tidak boleh jalan
 	reqCount   atomic.Int64
 	lastReq    atomic.Int64 // unix detik, 0 = belum pernah
 	httpServer *http.Server
@@ -233,6 +235,10 @@ func saveToken(t string) error {
 	return os.WriteFile(tokenPath, []byte(t), 0o600)
 }
 
+// loadOrCreateToken memuat token lama atau membuat baru. Bila token baru
+// gagal disimpan, tokenErr diisi dan startServer menolak jalan — agen
+// tidak boleh hidup dengan token yang hanya ada di memori lalu berubah
+// diam-diam sesudah restart (temuan review Copilot 2026-12-31).
 func loadOrCreateToken() {
 	tokenPath = tokenFilePath()
 	// Cari token lama v3 di semua tempat yang mungkin SEBELUM membuat baru.
@@ -262,7 +268,13 @@ func loadOrCreateToken() {
 			setToken(t)
 			tokenSource = c.label
 			if c.path != tokenPath {
-				_ = saveToken(t) // salin ke tempat tetap, berkas lama tidak disentuh
+				// Salin ke tempat tetap, berkas lama tidak disentuh.
+				// Bila salinan gagal, pakai berkas lama itu sendiri
+				// sebagai tempat tetap (tokennya sudah tersimpan di
+				// sana, jadi pasangan tetap aman).
+				if err := saveToken(t); err != nil {
+					tokenPath = c.path
+				}
 			}
 			return
 		}
@@ -278,7 +290,10 @@ func loadOrCreateToken() {
 	} else {
 		tokenSource = "token BARU (tidak ada token lama ditemukan)"
 	}
-	_ = saveToken(t)
+	if err := saveToken(t); err != nil {
+		tokenErr = fmt.Sprintf("Token gagal disimpan ke %s (%v). Agen tidak dijalankan supaya token tidak berubah diam-diam sesudah restart. Periksa izin folder itu, lalu jalankan lagi.", tokenPath, err)
+		setToken("")
+	}
 }
 
 // ---- IP Tailscale (100.64.0.0/10) ----
@@ -516,27 +531,60 @@ func listWindows() []windowInfo {
 	return out
 }
 
-// ---- server HTTP (protokol sama dengan v3) ----
+// ---- server HTTP ----
+// v4.5: token hanya header Authorization: Bearer, rate limit per IP
+// (umum 50/detik, /shot lebih ketat 5/detik), validasi parameter
+// ketat (salah = 400, bukan nol diam-diam).
+var (
+	generalLimiter = newRateLimiter(50, 50)
+	shotLimiter    = newRateLimiter(5, 5)
+)
+
 func writeText(w http.ResponseWriter, s string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write([]byte(s))
 }
 
+func badParam(w http.ResponseWriter, err error) {
+	w.WriteHeader(http.StatusBadRequest)
+	writeText(w, "ERROR parameter: "+err.Error())
+}
+
 func handler(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if !generalLimiter.allow(ip) {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		writeText(w, "ERROR terlalu banyak permintaan, coba lagi sebentar")
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	q := r.URL.Query()
-	if subtle.ConstantTimeCompare([]byte(q.Get("token")), []byte(currentToken())) != 1 {
+	if q.Has("token") {
+		// Token di URL tercatat di log; sejak v4.5 ditolak tegas supaya
+		// klien lama ketahuan dan pindah ke header.
+		w.WriteHeader(http.StatusBadRequest)
+		writeText(w, "ERROR token harus lewat header Authorization: Bearer, bukan ?token= di URL")
+		return
+	}
+	if !authorized(r, currentToken()) {
 		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if r.URL.Path == "/shot" && !shotLimiter.allow(ip) {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		writeText(w, "ERROR screenshot terlalu sering, coba lagi sebentar")
 		return
 	}
 	reqCount.Add(1)
 	lastReq.Store(time.Now().Unix())
-	atoi := func(name string) int {
-		n, _ := strconv.Atoi(q.Get(name))
-		return n
-	}
+	sw, sh := screenSize()
 	switch r.URL.Path {
 	case "/ping":
-		sw, sh := screenSize()
 		asal := "lama"
 		if strings.Contains(tokenSource, "BARU") {
 			asal = "baru"
@@ -558,7 +606,12 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(data)
 	case "/move", "/click", "/rclick", "/dclick":
-		setCursor(atoi("x"), atoi("y"))
+		x, y, err := coordParams(q, "x", "y", sw, sh)
+		if err != nil {
+			badParam(w, err)
+			return
+		}
+		setCursor(x, y)
 		time.Sleep(120 * time.Millisecond)
 		switch r.URL.Path {
 		case "/click":
@@ -574,10 +627,19 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			mouseEvent(mouseRightDown, 0)
 			mouseEvent(mouseRightUp, 0)
 		}
-		x, y := cursorPos()
-		writeText(w, fmt.Sprintf("OK x=%d y=%d", x, y))
+		cx, cy := cursorPos()
+		writeText(w, fmt.Sprintf("OK x=%d y=%d", cx, cy))
 	case "/drag":
-		x1, y1, x2, y2 := atoi("x1"), atoi("y1"), atoi("x2"), atoi("y2")
+		x1, y1, err := coordParams(q, "x1", "y1", sw, sh)
+		if err != nil {
+			badParam(w, err)
+			return
+		}
+		x2, y2, err := coordParams(q, "x2", "y2", sw, sh)
+		if err != nil {
+			badParam(w, err)
+			return
+		}
 		setCursor(x1, y1)
 		time.Sleep(150 * time.Millisecond)
 		mouseEvent(mouseLeftDown, 0)
@@ -588,15 +650,35 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		mouseEvent(mouseLeftUp, 0)
 		writeText(w, "OK drag")
 	case "/scroll":
-		setCursor(atoi("x"), atoi("y"))
+		x, y, err := coordParams(q, "x", "y", sw, sh)
+		if err != nil {
+			badParam(w, err)
+			return
+		}
+		n, err := intParam(q, "n", -maxScrollN, maxScrollN)
+		if err != nil {
+			badParam(w, err)
+			return
+		}
+		setCursor(x, y)
 		time.Sleep(100 * time.Millisecond)
-		mouseEvent(mouseWheel, int32(atoi("n")*120))
+		mouseEvent(mouseWheel, int32(n*120))
 		writeText(w, "OK scroll")
 	case "/type":
-		sendKeyEvents(parseSendKeys(q.Get("text")))
+		text, err := textParam(q, "text", maxTextRunes)
+		if err != nil {
+			badParam(w, err)
+			return
+		}
+		sendKeyEvents(parseSendKeys(text))
 		writeText(w, "OK")
 	case "/key":
-		sendKeyEvents(parseSendKeys(q.Get("keys")))
+		keys, err := textParam(q, "keys", maxKeysRunes)
+		if err != nil {
+			badParam(w, err)
+			return
+		}
+		sendKeyEvents(parseSendKeys(keys))
 		writeText(w, "OK")
 	case "/pos":
 		x, y := cursorPos()
@@ -608,7 +690,16 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		}
 		writeText(w, strings.Join(lines, "\n"))
 	case "/focus":
-		title := strings.ToLower(q.Get("title"))
+		rawTitle, err := textParam(q, "title", maxTitleRunes)
+		if err != nil {
+			badParam(w, err)
+			return
+		}
+		title := strings.ToLower(strings.TrimSpace(rawTitle))
+		if title == "" {
+			badParam(w, fmt.Errorf("parameter title wajib diisi"))
+			return
+		}
 		for _, wi := range listWindows() {
 			if strings.Contains(strings.ToLower(wi.Title), title) {
 				procShowWindow.Call(wi.Hwnd, 9) // SW_RESTORE
@@ -624,6 +715,10 @@ func handler(w http.ResponseWriter, r *http.Request) {
 }
 
 func startServer() {
+	if tokenErr != "" {
+		serverErr = tokenErr
+		return
+	}
 	listenIP = tailscaleIP()
 	if listenIP == "" {
 		serverErr = "IP Tailscale tidak ketemu. Nyalakan Tailscale dulu, lalu klik Coba Lagi."
@@ -636,7 +731,14 @@ func startServer() {
 		return
 	}
 	serverErr = ""
-	httpServer = &http.Server{Handler: http.HandlerFunc(handler)}
+	httpServer = &http.Server{
+		Handler:           http.HandlerFunc(handler),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second, // screenshot PNG besar
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
 	go func() { _ = httpServer.Serve(ln) }()
 }
 
@@ -873,8 +975,12 @@ var windowProc = syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, 
 			if messageBox("Buat token baru? Token lama langsung tidak bisa dipakai lagi, Betty harus diberi token yang baru.",
 				appTitle, 0x24) == 6 {
 				t := newToken()
-				if err := saveToken(t); err == nil {
+				if err := saveToken(t); err != nil {
+					messageBox("Token baru GAGAL disimpan, token lama tetap berlaku: "+err.Error(),
+						appTitle, 0x10) // MB_ICONERROR
+				} else {
 					setToken(t)
+					tokenErr = ""
 					messageBox("Token baru dibuat. Klik Salin Token untuk menyalinnya.",
 						appTitle, 0x40)
 				}

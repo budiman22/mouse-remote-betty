@@ -17,13 +17,13 @@ set -e
 : "${MOUSE_IP:?isi MOUSE_IP dengan IP Tailscale PC Windows}"
 : "${MOUSE_TOKEN:?isi MOUSE_TOKEN dengan token dari tombol Salin Token}"
 BASE="http://${MOUSE_IP}:8765"
-curl_args=(-s --max-time 30)
+curl_args=(-s --max-time 30 -H "Authorization: Bearer $MOUSE_TOKEN")
 [ -n "${MOUSE_PROXY:-}" ] && curl_args+=(--proxy "$MOUSE_PROXY")
 cmd=${1:?perintah kosong, contoh: mouse.sh ping}; shift
 if [ "$cmd" = shot ]; then
-  curl "${curl_args[@]}" "$BASE/shot?token=${MOUSE_TOKEN}" -o /tmp/win-shot.png
+  curl "${curl_args[@]}" "$BASE/shot" -o /tmp/win-shot.png
   echo /tmp/win-shot.png
 else
   args=(); for a in "$@"; do args+=(--data-urlencode "$a"); done
-  curl "${curl_args[@]}" -G "$BASE/$cmd" --data-urlencode "token=${MOUSE_TOKEN}" "${args[@]}"; echo
+  curl "${curl_args[@]}" -G "$BASE/$cmd" "${args[@]}"; echo
 fi

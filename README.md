@@ -1,11 +1,11 @@
-# Mouse Remote Betty v4.4
+# Mouse Remote Betty v4.5
 
 Agen kecil untuk Windows: AI agent (Betty) bisa menggerakkan mouse,
 mengetik, dan melihat layar PC lewat Tailscale, sementara pemilik PC
 bekerja dengan tangannya sendiri — misalnya teknisi menyolder dan
 mengukur, AI membuka skema dan mengoperasikan program programmer.
 
-Satu berkas `MouseRemoteBetty-v4.4.exe`, tidak perlu instalasi, tidak ada
+Satu berkas `MouseRemoteBetty-v4.5.exe`, tidak perlu instalasi, tidak ada
 jendela hitam. Ditulis dengan Go murni, tanpa dependensi luar.
 
 ## Perilaku seperti Tailscale
@@ -20,10 +20,10 @@ jendela hitam. Ditulis dengan Go murni, tanpa dependensi luar.
   kanan bawah dekat jam). Klik ikon tray untuk membuka jendela lagi.
 - **Berhenti hanya lewat Hentikan**: tombol **Hentikan** di jendela utama
   (dengan konfirmasi), atau klik kanan ikon tray → **Hentikan**.
-- **Shortcut Desktop** `Mouse Remote Betty v4.4` dibuat otomatis pada
+- **Shortcut Desktop** `Mouse Remote Betty v4.5` dibuat otomatis pada
   jalan pertama; tombol *Buat Shortcut di Desktop* membuatnya lagi bila
   .exe dipindah.
-- Versi selalu terlihat di jendela (v4.4), dan tiap perbaikan memakai
+- Versi selalu terlihat di jendela (v4.5), dan tiap perbaikan memakai
   nama berkas berbeda supaya update-nya kelihatan.
 
 Terbukti di PC pemilik 31 Desember 2026: sesudah restart dan login,
@@ -34,7 +34,7 @@ posisi mouse terbaca.
 
 1. Pastikan Tailscale di PC Windows menyala dan sudah login.
 2. Tutup Mouse Remote versi lama dulu bila ada (portnya sama, 8765).
-3. Klik dua kali `MouseRemoteBetty-v4.4.exe`. Jendela menampilkan status,
+3. Klik dua kali `MouseRemoteBetty-v4.5.exe`. Jendela menampilkan status,
    alamat `http://100.x.x.x:8765/`, dan aktivitas terakhir.
 4. Token unik per komputer tidak ditampilkan. Klik **Salin Token**, lalu
    berikan alamat + token hanya ke AI agent yang dipercaya. Token lama
@@ -45,7 +45,15 @@ posisi mouse terbaca.
 
 - Hanya mendengarkan di IP Tailscale (100.64.0.0/10), port 8765 — tidak
   terbuka ke jaringan lokal biasa apalagi internet.
-- Setiap perintah wajib membawa token yang benar; yang salah ditolak (403).
+- Setiap perintah wajib membawa token yang benar di header
+  `Authorization: Bearer <token>`; yang salah ditolak (403). Token di
+  URL (`?token=...`) sejak v4.5 ditolak (400) supaya tidak tercatat di log.
+- Rate limit per IP sumber: umum 50 permintaan/detik, `/shot` 5/detik
+  (kelebihan = 429); server punya timeout baca/tulis; parameter
+  divalidasi ketat (koordinat di dalam layar, batas panjang teks),
+  yang salah dibalas 400.
+- Bila token baru gagal disimpan, agen tidak menjalankan server dan
+  menampilkan sebabnya di jendela.
 - Kemampuan hanya: gerak/klik/drag/scroll mouse, ketik, screenshot,
   daftar jendela, fokus jendela. **Tidak ada kemampuan menghapus berkas**,
   menjalankan program, atau membaca isi disk.
@@ -54,11 +62,11 @@ posisi mouse terbaca.
 
 ## Protokol
 
-Semua permintaan `GET` dengan `?token=...`:
+Semua permintaan `GET` dengan header `Authorization: Bearer <token>` (token di URL ditolak 400):
 
 | Endpoint | Parameter | Balasan |
 |---|---|---|
-| `/ping` | — | `OK screen=1920x1080 token=lama tray=ada version=4.4` |
+| `/ping` | — | `OK screen=1920x1080 token=lama tray=ada version=4.5` |
 | `/shot` | — | PNG layar utama |
 | `/move` `/click` `/rclick` `/dclick` | `x`, `y` | `OK x=.. y=..` |
 | `/drag` | `x1 y1 x2 y2` | `OK drag` |
@@ -79,7 +87,7 @@ di `SKILL.md`.
 
 ```
 cd agent
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o MouseRemoteBetty-v4.4.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o MouseRemoteBetty-v4.5.exe .
 go test ./...
 ```
 
