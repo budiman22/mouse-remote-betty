@@ -1,0 +1,12 @@
+# Token adalah kredensial — tidak pernah masuk repo
+token.txt
+token-v4.txt
+*token*.txt
+
+# Hasil build (rilis .exe lewat GitHub Releases / Drive)
+*.exe
+*.zip
+
+# Berkas lokal
+.DS_Store
+Thumbs.db
