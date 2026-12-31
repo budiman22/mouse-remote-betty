@@ -1,6 +1,6 @@
 //go:build windows
 
-// Mouse Remote Betty v4.6 — agen mouse/keyboard/screenshot lewat Tailscale.
+// Mouse Remote Betty v4.7 — agen mouse/keyboard/screenshot lewat Tailscale.
 // Satu file .exe, tanpa instalasi. Protokol HTTP port 8765 dengan token
 // unik per komputer; sejak v4.5 token hanya lewat header
 // Authorization: Bearer (tidak lagi ?token= di URL), ada rate limit
@@ -33,7 +33,7 @@ const port = 8765
 
 // Versi yang ditampilkan ke pemilik (judul jendela, status, tray, /ping)
 // supaya jelas terlihat bila .exe sudah diperbarui.
-const appVersion = "4.6"
+const appVersion = "4.7"
 const appTitle = "Mouse Remote Betty v" + appVersion
 
 var (
@@ -488,7 +488,11 @@ var enumResult []windowInfo
 
 var enumCallback = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
 	vis, _, _ := procIsWindowVisible.Call(hwnd)
-	if vis == 0 {
+	// Jendela sendiri SELALU ikut terdaftar, termasuk saat sembunyi di
+	// tray. Menyaringnya membuat /windows dan /focus buta terhadap
+	// jendela agen sendiri (cacat uji 2026-12-31: /focus NOTFOUND
+	// padahal agen hidup).
+	if vis == 0 && hwnd != hwndMain {
 		return 1
 	}
 	buf := make([]uint16, 512)
@@ -593,7 +597,11 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		if trayAdded {
 			tray = "ada"
 		}
-		writeText(w, fmt.Sprintf("OK screen=%dx%d token=%s tray=%s version=%s", sw, sh, asal, tray, appVersion))
+		jendela := "sembunyi"
+		if mainWindowVisible() {
+			jendela = "tampil"
+		}
+		writeText(w, fmt.Sprintf("OK screen=%dx%d token=%s tray=%s window=%s version=%s", sw, sh, asal, tray, jendela, appVersion))
 	case "/shot":
 		data, err := screenshotPNG()
 		if err != nil {
@@ -683,10 +691,19 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	case "/pos":
 		x, y := cursorPos()
 		writeText(w, fmt.Sprintf("OK x=%d y=%d", x, y))
+	case "/show":
+		// Pemulihan jarak jauh: paksa jendela agen tampil, apa pun
+		// keadaan ikon tray. Permintaan diteruskan ke utas jendela.
+		requestShowMainWindow()
+		writeText(w, "OK show "+appTitle)
 	case "/windows":
 		var lines []string
 		for _, wi := range listWindows() {
-			lines = append(lines, fmt.Sprintf("%d\t%s\t%s", wi.PID, wi.Name, wi.Title))
+			judul := wi.Title
+			if wi.Hwnd == hwndMain && !mainWindowVisible() {
+				judul += " [sembunyi di tray]"
+			}
+			lines = append(lines, fmt.Sprintf("%d\t%s\t%s", wi.PID, wi.Name, judul))
 		}
 		writeText(w, strings.Join(lines, "\n"))
 	case "/focus":
@@ -701,9 +718,15 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, wi := range listWindows() {
-			if strings.Contains(strings.ToLower(wi.Title), title) {
-				procShowWindow.Call(wi.Hwnd, 9) // SW_RESTORE
-				procSetForegroundWindow.Call(wi.Hwnd)
+			if titleMatches(title, wi.Title) {
+				if wi.Hwnd == hwndMain {
+					// Jendela sendiri: tampilkan lewat utas jendela
+					// supaya terangkat ke depan walau sembunyi di tray.
+					requestShowMainWindow()
+				} else {
+					procShowWindow.Call(wi.Hwnd, 9) // SW_RESTORE
+					procSetForegroundWindow.Call(wi.Hwnd)
+				}
 				writeText(w, "OK focus "+wi.Title)
 				return
 			}
@@ -938,6 +961,13 @@ var windowProc = syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, 
 		handleTrayEvent(lParam)
 		return 0
 	}
+	if message == wmShowRequest ||
+		(wmShowRegistered != 0 && message == wmShowRegistered) {
+		// /show, /focus ke jendela sendiri, atau instansi kedua
+		// (klik shortcut) meminta jendela ditampilkan.
+		showMainWindow()
+		return 0
+	}
 	if wmTaskbarCreated != 0 && message == wmTaskbarCreated {
 		trayAdded = false // Explorer restart, ikon lama hilang
 		addTrayIcon()
@@ -958,9 +988,22 @@ var windowProc = syscall.NewCallback(func(hwnd uintptr, message uint32, wParam, 
 		}
 		hideToTray()
 		return 0
-	case 0x0113: // WM_TIMER
+	case 0x0113: // WM_TIMER (tiap detik)
+		trayTickCount++
 		if !trayAdded {
 			addTrayIcon() // coba lagi sampai Explorer menerima ikonnya
+		} else if trayTickCount%5 == 0 {
+			verifyTrayIcon() // ikon bisa hilang diam-diam (Explorer restart)
+		}
+		if !trayAdded && trayFailStreak >= 10 && !trayErrorShown &&
+			!mainWindowVisible() {
+			// Ikon tidak kunjung diterima dan jendela sembunyi:
+			// tampilkan jendela + sebabnya, jangan diam.
+			trayErrorShown = true
+			showMainWindow()
+			messageBox("Ikon tray gagal didaftarkan berulang kali ("+trayLastErr+"). "+
+				"Jendela ditampilkan supaya agen tetap bisa dibuka dan dihentikan.",
+				appTitle, 0x30) // MB_ICONWARNING
 		}
 		refreshLabels()
 		return 0
@@ -1025,6 +1068,14 @@ func main() {
 	}
 	procSetProcessDPIAware.Call()
 
+	// Pesan terdaftar untuk meminta instansi pertama menampilkan
+	// jendelanya; didaftarkan sebelum mutex supaya kedua instansi
+	// memegang nomor pesan yang sama.
+	if r, _, _ := procRegisterWindowMessage.Call(
+		uintptr(unsafe.Pointer(utf16Ptr("MouseRemoteBettyShowWindow")))); r != 0 {
+		wmShowRegistered = uint32(r)
+	}
+
 	// Satu salinan saja.
 	name, _ := syscall.UTF16PtrFromString("MouseRemoteBettyV4")
 	_, _, err := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(name)))
@@ -1035,6 +1086,13 @@ func main() {
 		// lalu v4.5 keluar diam-diam). TIDAK PERNAH keluar diam:
 		// tampilkan jendela salinan itu DAN kotak pesan yang
 		// menjelaskan versi mana yang masih jalan.
+		// Siarkan permintaan tampil: instansi pertama yang
+		// menampilkan jendelanya sendiri (ShowWindow dari proses
+		// lain sering tidak mengangkatnya ke depan).
+		if wmShowRegistered != 0 {
+			const hwndBroadcast = 0xFFFF
+			procPostMessageW.Call(hwndBroadcast, uintptr(wmShowRegistered), 0, 0)
+		}
 		existing, _, _ := procFindWindowW.Call(
 			uintptr(unsafe.Pointer(utf16Ptr("MouseRemoteBettyWindow"))), 0)
 		if existing != 0 {
@@ -1052,9 +1110,8 @@ func main() {
 					"lalu jalankan "+appTitle+" lagi.",
 					appTitle, 0x30) // MB_ICONWARNING
 			} else {
-				messageBox(appTitle+" sudah jalan, jendelanya saya tampilkan. "+
-					"Ikonnya juga ada di pojok kanan bawah, dekat jam.",
-					appTitle, 0x40)
+				// Versi sama: jendela yang muncul adalah umpan
+				// baliknya, tanpa kotak pesan yang mengganggu.
 			}
 		} else {
 			messageBox(appTitle+" sepertinya sudah jalan tapi jendelanya tidak ketemu. "+

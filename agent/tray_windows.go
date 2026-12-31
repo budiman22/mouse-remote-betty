@@ -23,10 +23,18 @@ var (
 	procDestroyWindow         = user32.NewProc("DestroyWindow")
 	procRegisterWindowMessage = user32.NewProc("RegisterWindowMessageW")
 	procFindWindowW           = user32.NewProc("FindWindowW")
+	procPostMessageW          = user32.NewProc("PostMessageW")
+	procSetWindowPos          = user32.NewProc("SetWindowPos")
+	procBringWindowToTop      = user32.NewProc("BringWindowToTop")
+	procIsIconic              = user32.NewProc("IsIconic")
 )
 
 const (
 	wmTrayCallback = 0x8001 // WM_APP + 1
+	// wmShowRequest: permintaan menampilkan jendela dari utas HTTP
+	// (endpoint /show). Jendela hanya boleh disentuh utas pemiliknya,
+	// jadi handler HTTP cukup mem-posting pesan ini.
+	wmShowRequest = 0x8002 // WM_APP + 2
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -79,6 +87,19 @@ var (
 	trayAdded        bool
 	trayBalloonShown bool
 	lastTrayTip      string
+	// trayFailStreak menghitung kegagalan NIM_ADD beruntun; trayLastErr
+	// sebab terakhirnya, ditampilkan ke pemilik bila ikon tidak kunjung
+	// diterima Explorer (tidak boleh gagal diam-diam).
+	trayFailStreak int
+	trayLastErr    string
+	trayErrorShown bool
+	trayTickCount  int
+	// wmShowRegistered: pesan terdaftar "tampilkan jendelamu" yang
+	// disiarkan instansi kedua (klik shortcut saat agen sembunyi di
+	// tray). ShowWindow dari proses lain sering tidak mengangkat
+	// jendela ke depan (pembatasan foreground Windows), jadi instansi
+	// pertama sendiri yang menampilkan jendelanya saat pesan ini tiba.
+	wmShowRegistered uint32
 	// Pesan "TaskbarCreated" dikirim Windows bila Explorer restart;
 	// ikon tray harus didaftarkan ulang saat itu.
 	wmTaskbarCreated uint32
@@ -115,13 +136,58 @@ func trayData(flags uint32) notifyIconData {
 	return d
 }
 
-func addTrayIcon() {
+// addTrayIcon mendaftarkan ikon tray dan melaporkan keberhasilannya.
+// Kegagalan dicatat (trayFailStreak/trayLastErr), bukan ditelan: /ping
+// tray=ada tidak boleh berbohong dan pemilik harus tahu bila ikonnya
+// tidak diterima Explorer.
+func addTrayIcon() bool {
 	if unsafe.Sizeof(notifyIconData{}) != 976 {
-		return // ukuran struct salah, jangan panggil Shell_NotifyIcon
+		trayAdded = false
+		trayLastErr = "ukuran struct NOTIFYICONDATA salah"
+		return false
 	}
 	d := trayData(nifMessage | nifIcon | nifTip)
-	r, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&d)))
-	trayAdded = r != 0
+	r, _, e := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&d)))
+	if r == 0 {
+		// Mungkin ikon lama masih terdaftar (Explorer restart tidak
+		// selalu membersihkannya): hapus lalu tambah sekali lagi.
+		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&d)))
+		r, _, e = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&d)))
+	}
+	if r == 0 {
+		trayAdded = false
+		trayFailStreak++
+		trayLastErr = e.Error()
+		return false
+	}
+	// NIM_MODIFY sesudah ADD memastikan ikon, tooltip, dan pesan
+	// callback benar-benar terpasang di shell.
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&d)))
+	trayAdded = true
+	trayFailStreak = 0
+	trayLastErr = ""
+	lastTrayTip = trayTip()
+	return true
+}
+
+// verifyTrayIcon memeriksa ikon tray masih dikenal Explorer. NIM_MODIFY
+// pada ikon yang sudah hilang (Explorer restart, ikon dibersihkan)
+// mengembalikan FALSE; saat itu ikon didaftarkan ulang. Tanpa ini
+// trayAdded bisa tetap true padahal ikonnya sudah tidak ada — persis
+// cacat uji 2026-12-31: /ping bilang tray=ada, ikon tidak kelihatan,
+// jendela tidak bisa dibuka lagi.
+func verifyTrayIcon() {
+	if !trayAdded {
+		addTrayIcon()
+		return
+	}
+	d := trayData(nifTip)
+	r, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&d)))
+	if r == 0 {
+		trayAdded = false
+		addTrayIcon()
+		return
+	}
 	lastTrayTip = trayTip()
 }
 
@@ -144,16 +210,63 @@ func removeTrayIcon() {
 	trayAdded = false
 }
 
+// showMainWindow menampilkan jendela dan mengangkatnya ke depan.
+// SW_RESTORE saja tidak cukup untuk jendela yang disembunyikan dengan
+// SW_HIDE (bukan diminimalkan), dan SetForegroundWindow dari proses
+// latar sering ditolak Windows; urutan di bawah ini yang terbukti
+// mengangkat jendela tray ke depan.
 func showMainWindow() {
-	procShowWindow.Call(hwndMain, swRestore)
+	procShowWindow.Call(hwndMain, swShow)
+	if iconic, _, _ := procIsIconic.Call(hwndMain); iconic != 0 {
+		procShowWindow.Call(hwndMain, swRestore)
+	}
+	const (
+		hwndTopMost   = ^uintptr(0) // HWND_TOPMOST = -1
+		hwndNoTopMost = ^uintptr(1) // HWND_NOTOPMOST = -2
+		swpNoSize     = 0x0001
+		swpNoMove     = 0x0002
+		swpShowWindow = 0x0040
+	)
+	procSetWindowPos.Call(hwndMain, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+	procSetWindowPos.Call(hwndMain, hwndNoTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+	procBringWindowToTop.Call(hwndMain)
 	procSetForegroundWindow.Call(hwndMain)
 	refreshLabels()
 }
 
+// requestShowMainWindow meminta utas jendela menampilkan jendela.
+// Aman dipanggil dari utas HTTP (endpoint /show, /focus ke jendela
+// sendiri) karena hanya mem-posting pesan.
+func requestShowMainWindow() {
+	procPostMessageW.Call(hwndMain, wmShowRequest, 0, 0)
+}
+
+func mainWindowVisible() bool {
+	vis, _, _ := procIsWindowVisible.Call(hwndMain)
+	return vis != 0
+}
+
+// toggleMainWindow: klik kiri ikon tray membuka jendela bila sembunyi,
+// menyembunyikannya lagi bila tampil.
+func toggleMainWindow() {
+	if mainWindowVisible() {
+		hideToTray()
+	} else {
+		showMainWindow()
+	}
+}
+
 // hideToTray menyembunyikan jendela; agen dan server tetap jalan.
+// Bila ikon tray tidak bisa didaftarkan, jendela TIDAK disembunyikan
+// dan pemilik diberi tahu — menyembunyikan jendela tanpa ikon tray
+// membuat agen tidak bisa dibuka lagi (cacat uji 2026-12-31).
 func hideToTray() {
-	if !trayAdded {
-		addTrayIcon()
+	if !trayAdded && !addTrayIcon() {
+		showMainWindow()
+		messageBox("Ikon tray gagal didaftarkan ("+trayLastErr+"), jadi jendela tidak disembunyikan supaya agen tetap bisa dibuka. "+
+			"Jalan pemulihan jarak jauh: endpoint /show.",
+			appTitle, 0x30) // MB_ICONWARNING
+		return
 	}
 	procShowWindow.Call(hwndMain, swHide)
 	if trayAdded && !trayBalloonShown {
@@ -206,8 +319,8 @@ func showTrayMenu() {
 // lParam berisi pesan mouse (WM_LBUTTONUP, WM_RBUTTONUP, ...).
 func handleTrayEvent(lParam uintptr) {
 	switch lParam & 0xFFFF {
-	case 0x0202, 0x0203: // WM_LBUTTONUP, WM_LBUTTONDBLCLK
-		showMainWindow()
+	case 0x0202: // WM_LBUTTONUP: klik kiri membuka/menyembunyikan
+		toggleMainWindow()
 	case 0x0205, 0x007B: // WM_RBUTTONUP, WM_CONTEXTMENU
 		showTrayMenu()
 	}

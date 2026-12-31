@@ -1,30 +1,31 @@
-# Mouse Remote Betty v4.6 (.exe)
+# Mouse Remote Betty v4.7 (.exe)
 
 Agen kecil untuk Windows: Betty bisa menggerakkan mouse, mengetik, dan
 melihat layar PC lewat Tailscale, sementara pemilik PC bekerja dengan
-tangannya sendiri. Satu berkas `MouseRemoteBetty-v4.6.exe`, tidak perlu
+tangannya sendiri. Satu berkas `MouseRemoteBetty-v4.7.exe`, tidak perlu
 instalasi, tidak ada jendela hitam.
 
 ## Cara pakai
 
 1. Pastikan Tailscale di PC Windows menyala dan sudah login.
 2. **Tutup Mouse Remote versi lama (v3) dulu** — portnya sama (8765),
-   dua-duanya tidak bisa jalan bersamaan. Jendela v4.6 akan memberi tahu
+   dua-duanya tidak bisa jalan bersamaan. Jendela v4.7 akan memberi tahu
    kalau port masih dipakai; tutup v3 lalu klik **Coba Lagi**.
-3. Klik dua kali `MouseRemoteBetty-v4.6.exe`. Jendela menampilkan status
+3. Klik dua kali `MouseRemoteBetty-v4.7.exe`. Jendela menampilkan status
    (jalan/belum), alamat `http://100.x.x.x:8765/`, dan aktivitas terakhir.
 4. **Jalan sendiri saat Windows login menyala secara bawaan** sejak
    pertama kali dijalankan (seperti Tailscale): sesudah PC mati lalu
    dinyalakan dan login, agen langsung jalan diam-diam di tray.
    Hilangkan centang **Jalan sendiri saat Windows login** untuk
    mencopotnya; pilihan itu diingat dan tidak ditimpa lagi.
-5. **Shortcut Desktop** `Mouse Remote Betty v4.6` dibuat otomatis pada
+5. **Shortcut Desktop** `Mouse Remote Betty v4.7` dibuat otomatis pada
    jalan pertama versi ini. Tombol **Buat Shortcut di Desktop** di
    jendela utama membuatnya lagi / memperbaruinya bila .exe dipindah.
    Menghapus shortcut tidak membuatnya muncul lagi sendiri.
 6. **Menutup jendela tidak menghentikan agen** — jendela hanya
    menyembunyi ke ikon tray di pojok kanan bawah, dekat jam.
-   Klik ikon tray untuk membuka jendela lagi. Berhenti sungguhan:
+   Klik ikon tray untuk membuka/menyembunyikan jendela. Bila ikon tray
+   hilang, klik shortcut Desktop atau panggil endpoint `/show`. Berhenti sungguhan:
    klik tombol **Hentikan** di jendela utama (ada konfirmasi), atau
    klik kanan ikon tray, pilih **Hentikan**. Menu tray juga
    menampilkan status jalan/belum.
@@ -55,7 +56,7 @@ instalasi, tidak ada jendela hitam.
   tidak terbuka ke jaringan lokal biasa apalagi internet.
 - Setiap perintah wajib membawa token yang benar di header
   `Authorization: Bearer <token>`; yang salah ditolak (403). Token di
-  URL (`?token=...`) sejak v4.6 ditolak (400) supaya tidak tercatat di log.
+  URL (`?token=...`) sejak v4.5 ditolak (400) supaya tidak tercatat di log.
 - Rate limit per IP sumber: umum 50 permintaan/detik, `/shot` 5/detik;
   kelebihan dibalas 429. Server punya timeout baca/tulis.
 - Parameter divalidasi ketat: koordinat harus di dalam layar, teks
@@ -75,7 +76,7 @@ Semua permintaan `GET` dengan header `Authorization: Bearer <token>` (token di U
 
 | Endpoint | Parameter | Balasan |
 |---|---|---|
-| `/ping` | — | `OK screen=1920x1080 token=lama tray=ada version=4.6` |
+| `/ping` | — | `OK screen=1920x1080 token=lama tray=ada window=tampil version=4.7` |
 | `/shot` | — | PNG layar utama |
 | `/move` `/click` `/rclick` `/dclick` | `x`, `y` | `OK x=.. y=..` |
 | `/drag` | `x1 y1 x2 y2` | `OK drag` |
@@ -83,7 +84,8 @@ Semua permintaan `GET` dengan header `Authorization: Bearer <token>` (token di U
 | `/type` | `text` | `OK` (sintaks SendKeys) |
 | `/key` | `keys` | `OK` (mis. `{ENTER}`, `%{TAB}`, `^{s}`) |
 | `/pos` | — | `OK x=.. y=..` |
-| `/windows` | — | baris `pid<TAB>proses<TAB>judul` |
+| `/show` | — | `OK show Mouse Remote Betty v4.7` — paksa jendela agen tampil (pemulihan bila ikon tray hilang) |
+| `/windows` | — | baris `pid<TAB>proses<TAB>judul` (jendela agen sendiri ikut, ditandai `[sembunyi di tray]` bila sembunyi) |
 | `/focus` | `title` (potongan judul) | `OK focus <judul>` / `NOTFOUND` |
 
 ## Membangun dari sumber
@@ -99,7 +101,7 @@ shortcut Desktop. Membuat ulang .syso bila ikon berubah:
 
 ```
 cd v4
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o MouseRemoteBetty-v4.6.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o MouseRemoteBetty-v4.7.exe .
 go test ./...   # uji SendKeys, screenshot, auth header, rate limit, validasi
 ```
 
