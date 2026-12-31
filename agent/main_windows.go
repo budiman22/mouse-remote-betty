@@ -1,6 +1,6 @@
 //go:build windows
 
-// Mouse Remote Betty v4.5 — agen mouse/keyboard/screenshot lewat Tailscale.
+// Mouse Remote Betty v4.6 — agen mouse/keyboard/screenshot lewat Tailscale.
 // Satu file .exe, tanpa instalasi. Protokol HTTP port 8765 dengan token
 // unik per komputer; sejak v4.5 token hanya lewat header
 // Authorization: Bearer (tidak lagi ?token= di URL), ada rate limit
@@ -33,7 +33,7 @@ const port = 8765
 
 // Versi yang ditampilkan ke pemilik (judul jendela, status, tray, /ping)
 // supaya jelas terlihat bila .exe sudah diperbarui.
-const appVersion = "4.5"
+const appVersion = "4.6"
 const appTitle = "Mouse Remote Betty v" + appVersion
 
 var (
@@ -1029,15 +1029,38 @@ func main() {
 	name, _ := syscall.UTF16PtrFromString("MouseRemoteBettyV4")
 	_, _, err := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(name)))
 	if err != nil && err.(syscall.Errno) == 183 { // ERROR_ALREADY_EXISTS
-		// Salinan yang sudah jalan mungkin sembunyi di tray;
-		// tampilkan jendelanya, jangan buat yang kedua.
-		if existing, _, _ := procFindWindowW.Call(
-			uintptr(unsafe.Pointer(utf16Ptr("MouseRemoteBettyWindow"))), 0); existing != 0 {
+		// Salinan lain sudah jalan (mungkin versi lama sembunyi di
+		// tray — bug uji 2026-12-31: v4.5 diklik tidak menampilkan
+		// apa-apa karena v4.4 masih hidup memegang mutex yang sama,
+		// lalu v4.5 keluar diam-diam). TIDAK PERNAH keluar diam:
+		// tampilkan jendela salinan itu DAN kotak pesan yang
+		// menjelaskan versi mana yang masih jalan.
+		existing, _, _ := procFindWindowW.Call(
+			uintptr(unsafe.Pointer(utf16Ptr("MouseRemoteBettyWindow"))), 0)
+		if existing != 0 {
+			buf := make([]uint16, 256)
+			procGetWindowTextW.Call(existing,
+				uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+			oldTitle := syscall.UTF16ToString(buf)
+			procShowWindow.Call(existing, swShow)
 			procShowWindow.Call(existing, swRestore)
 			procSetForegroundWindow.Call(existing)
+			if oldTitle != "" && oldTitle != appTitle {
+				messageBox("Yang masih jalan adalah versi lama: "+oldTitle+".\r\n\r\n"+
+					appTitle+" belum bisa jalan selama versi lama itu hidup.\r\n"+
+					"Klik tombol Hentikan pada jendela versi lama itu (sudah saya tampilkan), "+
+					"lalu jalankan "+appTitle+" lagi.",
+					appTitle, 0x30) // MB_ICONWARNING
+			} else {
+				messageBox(appTitle+" sudah jalan, jendelanya saya tampilkan. "+
+					"Ikonnya juga ada di pojok kanan bawah, dekat jam.",
+					appTitle, 0x40)
+			}
 		} else {
-			messageBox(appTitle+" sudah jalan. Lihat ikonnya di pojok kanan bawah, dekat jam.",
-				appTitle, 0x40)
+			messageBox(appTitle+" sepertinya sudah jalan tapi jendelanya tidak ketemu. "+
+				"Lihat ikonnya di pojok kanan bawah dekat jam, klik kanan lalu Hentikan, "+
+				"kemudian jalankan lagi.",
+				appTitle, 0x30)
 		}
 		return
 	}
@@ -1068,7 +1091,11 @@ func main() {
 		ClassName:  className,
 	}
 	wc.Size = uint32(unsafe.Sizeof(wc))
-	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if r, _, e := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
+		messageBox("Gagal mendaftarkan jendela ("+e.Error()+"). Agen tidak dijalankan.",
+			appTitle, 0x10) // MB_ICONERROR
+		return
+	}
 
 	const (
 		wsOverlappedWindow = 0x00CF0000
@@ -1085,6 +1112,9 @@ func main() {
 		0x80000000, 0x80000000, 480, 451, // CW_USEDEFAULT
 		0, 0, 0, 0)
 	if hwndMain == 0 {
+		messageBox("Gagal membuat jendela utama. Agen tidak dijalankan. "+
+			"Coba jalankan lagi; bila tetap gagal, kabari Betty.",
+			appTitle, 0x10) // MB_ICONERROR
 		return
 	}
 
@@ -1118,6 +1148,9 @@ func main() {
 	}
 	addTrayIcon()
 	refreshLabels()
+	if !background && serverErr != "" {
+		messageBox("Agen belum jalan:\r\n\r\n"+serverErr, appTitle, 0x30)
+	}
 	procSetTimer.Call(hwndMain, 1, 1000, 0)
 	if !background {
 		procShowWindow.Call(hwndMain, swShow)
